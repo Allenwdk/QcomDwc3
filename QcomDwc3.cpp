@@ -10,7 +10,11 @@
 #include "GeniI2c.h"
 #include "QcomUcsi.h"
 #include "QcomRpmh.h"
+#ifdef QCOM_DWC3_UKE_USB2
+#include "UkeUsbBoard.h"
+#else
 #include "AppsSmmuLock.h"
+#endif
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -37,12 +41,18 @@ volatile uint32_t native_usb_stats[54];
 }
 namespace {
 // The DWC3 global, device and OTG registers in the window Apple's class addresses: base + 0xc000.
-constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch = kCore + 0xf8800, kGcc = 0x100000, kTcsr = 0x1fd5000,
-    kPhy = 0x088e3000, kSmmu = 0x15000000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;
-constexpr uint32_t kCmdDbSize = 0x20000, kIrq = 133 + 32, kSid = 0x40;
-constexpr unsigned kOwnedTcs = 2;   // shared with the microphone rail under the same lock
+constexpr uint64_t kCore = 0x0a600000, kAppleWindow = kCore + 0xc000, kQscratch = kCore + 0xf8800, kSmmu = 0x15000000;
+constexpr uint32_t kIrq = 133 + 32, kSid = 0x40;
+#ifndef QCOM_DWC3_UKE_USB2
+constexpr uint64_t kGcc = 0x100000, kTcsr = 0x1fd5000, kPhy = 0x088e3000, kRsc = 0x17a20000, kCmdDb = 0x81c60000;
+constexpr uint32_t kCmdDbSize = 0x20000;
+constexpr unsigned kOwnedTcs = 2;
+#endif
 struct Region {IOMemoryMap *map; volatile uint32_t *va;};
-Region gGcc, gScratch, gPhy, gTcsrMap;
+Region gScratch;
+#ifndef QCOM_DWC3_UKE_USB2
+Region gGcc, gPhy, gTcsrMap;
+#endif
 bool gSuperSpeed;
 void stage(int value) {native_usb_stats[0] = (uint32_t)value;}
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
@@ -53,6 +63,7 @@ bool mapRegion(Region &r, uint64_t pa, uint64_t bytes) {
     return r.va != nullptr;
 }
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+#ifndef QCOM_DWC3_UKE_USB2
 bool waitBits(volatile uint32_t *reg, uint32_t mask, uint32_t value, unsigned ms) {
     for (unsigned i = 0; i < ms * 10; ++i) {
         if ((*reg & mask) == value) return true;
@@ -212,6 +223,7 @@ void phyInit() {
         barrier();
     }
 }
+#endif
 // dwc3_qcom_select_utmi_clk: no PIPE clock until the QMP PHY runs.
 void selectUtmiClock() {
     volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
@@ -226,6 +238,7 @@ void vbusOverride(bool on) {
     barrier();
     native_usb_stats[10] = *hs;
 }
+#ifndef QCOM_DWC3_UKE_USB2
 // PS5169 retimer on i2c@a80000 (wrap 1 engine 0), address 0x28, reset GPIO 7 active low: the sequence of Linux ps5169.c for USB only.
 uint32_t i2cRead(void *ctx, uint32_t reg) {return static_cast<volatile uint32_t *>(ctx)[reg / 4];}
 void i2cWrite(void *ctx, uint32_t reg, uint32_t value) {static_cast<volatile uint32_t *>(ctx)[reg / 4] = value; barrier();}
@@ -341,6 +354,7 @@ bool superSpeedInit() {
     tlmm.map->release();
     return retimerInit(reverse) && qmpInit(reverse);
 }
+#endif
 Region gSmmu;
 // Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the SMMU's output
 // attributes, as in Linux (dma-coherent, IOMMU_CACHE page tables): a stage 1 context with an identity map of DRAM in 1 GiB blocks,
@@ -401,7 +415,18 @@ bool smmuIdentity() {
     cb[kCbTlbSync / 4] = 0;
     barrier();
     for (unsigned i = 0; i < 1000 && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);
+    if (cb[kCbTlbStatus / 4] & 1u) {
+        gSmmuTable->complete();
+        OSSafeReleaseNULL(gSmmuTable);
+        return false;
+    }
     cb[kCbFsr / 4] = cb[kCbFsr / 4];
+    if (!tablePa || (tablePa & 4095) || cb[kCbTtbr0 / 4] != (uint32_t)tablePa ||
+        cb[kCbTtbr0 / 4 + 1] != (uint32_t)(tablePa >> 32) || (cb[kCbMair0 / 4] & 255u) != 255u) {
+        gSmmuTable->complete();
+        OSSafeReleaseNULL(gSmmuTable);
+        return false;
+    }
     cb[kCbSctlr / 4] = 1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12;             // M, TRE, AFE, CFRE, ASIDPNE
     barrier();
     gSmmu.va[(0xc00 + 4 * slot) / 4] = bank;                                    // S2CR translate to the bank, then the match
@@ -412,7 +437,14 @@ bool smmuIdentity() {
     gSmmuBank = bank; gSmmuPages = pages;
     const bool ok = (cb[kCbSctlr / 4] & 1u) && (gSmmu.va[(0xc00 + 4 * slot) / 4] & 255) == bank &&
                     gSmmu.va[(0x800 + 4 * slot) / 4] == (0x80000000u | kSid);
-    if (!ok) IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
+    if (!ok) {
+        IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
+        gSmmu.va[(0x800 + 4 * slot) / 4] = 0;
+        barrier();
+        gSmmu.va[(0xc00 + 4 * slot) / 4] = 2u << 16;
+        cb[kCbSctlr / 4] = 0;
+        barrier();
+    }
     return ok;
 }
 }  // namespace
@@ -518,7 +550,22 @@ public:
         fields[0] = 1; fields[1] = 0; fields[2] = 4; fields[3] = 4;
     }
     IOReturn XDCI_CONTROLLER_RESET() override {
+#ifdef QCOM_DWC3_UKE_USB2
+        // The stock Apple virtual method writes DCTL.CSFTRST. Use the Cliffs block reset with the
+        // device stopped, and require a fresh core ID and a halted device after restoring UTMI.
+        constexpr uint32_t dctlBusy = (1u << 31) | (1u << 30);
+        IOReturn result = kIOReturnNotReady;
+        if (!(read(0x704) & dctlBusy) && (read(0x70c) & (1u << 22)) && uke_usb_reset_controller()) {
+            selectUtmiClock();
+            const uint32_t id = read(0x120);
+            write(0x110, (read(0x110) & ~(3u << 12)) | 2u << 12);
+            if (id == native_usb_stats[1] && !(read(0x704) & dctlBusy) &&
+                (read(0x70c) & (1u << 22)) && (read(0x110) & (3u << 12)) == (2u << 12))
+                result = kIOReturnSuccess;
+        }
+#else
         const IOReturn result = AppleUSBXDCI::XDCI_CONTROLLER_RESET();
+#endif
         native_usb_stats[14] = (uint32_t)result;
         if (result != kIOReturnSuccess) return result;
         uint32_t *fields = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x2628);
@@ -575,6 +622,15 @@ OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
 namespace {
 bool bringUp() {
     stage(1);
+#ifdef QCOM_DWC3_UKE_USB2
+    if (!mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
+    gScratch.va += (kQscratch & 0xfff) / 4;
+    const int failure = uke_usb2_hardware_init();
+    if (failure) {stage(failure); return false;}
+    stage(5);
+    if (!smmuIdentity()) {stage(-5); return false;}
+    selectUtmiClock();
+#else
     if (!mapRegion(gGcc, kGcc, 0x1f0000) || !mapRegion(gTcsrMap, kTcsr, 0x1000) || !mapRegion(gPhy, kPhy, 0x1000) ||
         !mapRegion(gScratch, kQscratch & ~0xfffull, 0x1000)) {stage(-1); return false;}
     gScratch.va += (kQscratch & 0xfff) / 4;
@@ -593,6 +649,7 @@ bool bringUp() {
     IOSleep(2);
     gSuperSpeed = superSpeedInit();
     if (!gSuperSpeed) selectUtmiClock();
+#endif
     stage(8);
     Region window = {};
     if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}
@@ -600,6 +657,9 @@ bool bringUp() {
     native_usb_stats[1] = id;
     window.map->release();
     if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) {stage(-9); return false;}
+#ifdef QCOM_DWC3_UKE_USB2
+    if ((gScratch.va[0x8 / 4] & 0x109u) != 0x9u) {stage(-8); return false;}
+#endif
     stage(9);
     return true;
 }
@@ -664,6 +724,9 @@ void leaveRole(int role) {
 }
 // __dwc3_set_mode: a core soft reset between the roles, then the port capability.
 void setCoreRole(int role) {
+#ifdef QCOM_DWC3_UKE_USB2
+    (void)role;
+#else
     if (gCoreRole == role) return;
     volatile uint32_t *gctl = gGlobals.va + 0x110 / 4;
     QcomDwc3Nub::route(nullptr);
@@ -681,9 +744,13 @@ void setCoreRole(int role) {
     gCoreRole = role;
     gDeviceStackAllowed = role == kRoleDevice;
     repeater(false, role == kRoleHost);
+#endif
 }
 // qmp_combo_typec_switch_set and ps5169: the lanes follow the plug. The GPIO means something once a cable is in.
 void followOrientation() {
+#ifdef QCOM_DWC3_UKE_USB2
+    return;
+#else
     Region tlmm = {};
     if (!mapRegion(tlmm, 0xf100000, 0x10000)) return;
     const uint32_t reverse = tlmm.va[(11 * 0x1000 + 4) / 4] & 1u;
@@ -692,6 +759,7 @@ void followOrientation() {
         gSuperSpeed = superSpeedInit();
         if (!gSuperSpeed) selectUtmiClock();
     }
+#endif
 }
 void enterHost() {
     QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
@@ -815,6 +883,24 @@ extern "C" void qcom_dwc3_diag(bool cycle) {
     Region window = {};
     if (!mapRegion(window, kAppleWindow, 0x1000) || !gSmmu.va) return;
     const uint32_t pages = gSmmuPages, bank = gSmmuBank;
+#ifdef QCOM_DWC3_UKE_USB2
+    (void)cycle;
+    // Capture changes quickly, without reading or acknowledging an event owned by AppleUSBXDCI.
+    uint32_t lastIrq = 0, lastDsts = 0xffffffffu;
+    for (unsigned i = 0; i < 3000; ++i) {
+        const uint32_t irq = native_usb_stats[11], dsts = window.va[0x70c / 4];
+        if (i % 250 == 0 || (irq != lastIrq && lastIrq == 0) || (dsts & 0x7c000fu) != (lastDsts & 0x7c000fu)) {
+            printf("[usb] uke t=%u irq=%u dsts=%08x dctl=%08x ep=%08x ep0=%08x evsz=%08x evcnt=%08x fsr=%08x/%08x\n",
+                   i * 20, irq, dsts, window.va[0x704 / 4], window.va[0x720 / 4], window.va[0x80c / 4],
+                   window.va[0x408 / 4], window.va[0x40c / 4], gSmmu.va[0x48 / 4],
+                   gSmmu.va[(pages + bank) * 1024 + 0x58 / 4]);
+        }
+        lastIrq = irq;
+        lastDsts = dsts;
+        IOSleep(20);
+    }
+    window.map->release();
+#else
     for (uint32_t tick = 0;; ++tick) {
         const uint32_t ltssm = window.va[0x164 / 4];
         native_usb_stats[36] = native_usb_stats[36] | 1u << ((ltssm >> 22) & 15u);
@@ -830,6 +916,7 @@ extern "C" void qcom_dwc3_diag(bool cycle) {
         if (cycle && tick == 18000) {wantRole(kRoleDevice); native_usb_stats[39] = 2;}
         IOSleep(5);
     }
+#endif
 }
 extern "C" void qcom_dwc3_publish(void) {
     do {
@@ -853,13 +940,30 @@ extern "C" void qcom_dwc3_publish(void) {
         QcomDwc3Xdci *controller = OSTypeAlloc(QcomDwc3Xdci);
         if (!controller || !controller->init()) {stage(-14); break;}
         if (!controller->attach(nub)) {stage(-15); break;}
+#ifdef QCOM_DWC3_UKE_USB2
+        QcomDwc3Nub::route(nub);
+#endif
         const bool started = controller->start(nub);
         native_usb_stats[19] = started;
-        if (!started) {stage(-16); break;}
+        if (!started) {
+#ifdef QCOM_DWC3_UKE_USB2
+            QcomDwc3Nub::route(nullptr);
+            controller->detach(nub);
+            controller->release();
+#endif
+            stage(-16);
+            break;
+        }
         stage(11);
         gController = controller;
         gDeviceNub = nub;
         gActiveNub = nub;
+#ifdef QCOM_DWC3_UKE_USB2
+        IOService::getResourceService()->setProperty("AppleUSBCableType", "USBHost");
+        native_usb_stats[20] = (uint32_t)controller->cable(true);
+        stage(12);
+        return;
+#endif
         // The core stays in the device role until a role asks otherwise: the controller's reset set it.
         thread_t thread = nullptr;
         // usb-host=<seconds>: the host role that long after this point, whatever is on the cable, to bring the controller up with nothing
